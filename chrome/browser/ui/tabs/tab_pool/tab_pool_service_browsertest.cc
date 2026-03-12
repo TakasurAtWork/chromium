@@ -127,7 +127,7 @@ class TabPoolServiceBrowserTest : public InProcessBrowserTest {
   }
 
  private:
-  base::CallbackListRegistration dependency_manager_subscription_;
+  base::CallbackListSubscription dependency_manager_subscription_;
 };
 
 // ---------------------------------------------------------------------------

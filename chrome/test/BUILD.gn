@@ -4233,6 +4233,7 @@ if (!is_android) {
       "//chrome/browser/ui/tabs/organization:browser_tests",
       "//chrome/browser/ui/tabs/saved_tab_groups",
       "//chrome/browser/ui/tabs/saved_tab_groups:browser_tests",
+      "//chrome/browser/ui/tabs/tab_pool:browser_tests",
       "//chrome/browser/ui/toolbar",
       "//chrome/browser/ui/toolbar/chrome_labs",
       "//chrome/browser/ui/toolbar/pinned_toolbar",

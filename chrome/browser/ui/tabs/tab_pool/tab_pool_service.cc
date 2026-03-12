@@ -156,6 +156,23 @@ bool TabPoolService::TransferTabToWindow(
 
   --processing_depth_;
 
+  // Update active window tracking for the transferred tab.
+  auto target_window_it = window_tab_strip_map_.find(target_tab_strip);
+  if (target_window_it != window_tab_strip_map_.end()) {
+    SessionID target_window_id = target_window_it->second;
+    std::optional<SessionID> old_window_id;
+    auto existing = tab_active_window_map_.find(source_tab_id);
+    if (existing != tab_active_window_map_.end()) {
+      old_window_id = existing->second;
+    }
+    tab_active_window_map_.insert_or_assign(source_tab_id, target_window_id);
+
+    for (TabPoolObserver& observer : observers_) {
+      observer.OnTabActiveWindowChanged(source_tab_id, old_window_id,
+                                        target_window_id);
+    }
+  }
+
   // Schedule deferred mirror sync to update all windows.
   ScheduleMirrorSync();
 
@@ -282,15 +299,18 @@ void TabPoolService::OnTabStripModelChanged(
       MirrorTabData* mirror_data =
           MirrorTabData::FromWebContents(removed_tab.contents);
       if (mirror_data) {
-        // A mirror tab was closed by the user. Close the real source tab
-        // and all other mirrors for it (unified pool behavior).
-        SessionID source_tab_id = mirror_data->source_tab_id();
-        LOG(ERROR) << "[TabPool] Mirror closed in window " << window_id.id()
-                   << ", closing source tab " << source_tab_id.id();
-        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-            FROM_HERE,
-            base::BindOnce(&TabPoolService::CloseRealTabAndMirrors,
-                           weak_factory_.GetWeakPtr(), source_tab_id));
+        // A mirror tab was closed. Only propagate to the real source tab
+        // if the user explicitly closed this mirror — NOT if the entire
+        // tab strip is closing (e.g., window shutdown).
+        if (!tab_strip_model->closing_all()) {
+          SessionID source_tab_id = mirror_data->source_tab_id();
+          LOG(ERROR) << "[TabPool] Mirror closed in window " << window_id.id()
+                     << ", closing source tab " << source_tab_id.id();
+          base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+              FROM_HERE,
+              base::BindOnce(&TabPoolService::CloseRealTabAndMirrors,
+                             weak_factory_.GetWeakPtr(), source_tab_id));
+        }
       } else {
         // A real tab was removed. Clean up tracking and mirrors.
         SessionID tab_id =
@@ -381,8 +401,11 @@ void TabPoolService::SyncAllMirrors() {
   if (window_tab_strip_map_.size() < 2) {
     // Only one (or zero) windows — remove any stale mirrors from it.
     if (window_tab_strip_map_.size() == 1) {
+      TabStripModel* sole_strip = window_tab_strip_map_.begin()->first;
       ++processing_depth_;
-      RemoveMirrorsFromWindow(window_tab_strip_map_.begin()->first);
+      // RemoveMirrorsFromWindow only closes mirror tabs, not real tabs,
+      // so the window won't close and the pointer stays valid.
+      RemoveMirrorsFromWindow(sole_strip);
       --processing_depth_;
     }
     return;

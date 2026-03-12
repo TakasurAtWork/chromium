@@ -108,8 +108,9 @@ class TabPoolService : public BrowserCollectionObserver,
   // Removes all mirror tabs from a specific window.
   void RemoveMirrorsFromWindow(TabStripModel* tab_strip);
 
-  // Guard to prevent re-entrant mirror creation.
-  bool is_processing_ = false;
+  // Guard to prevent re-entrant mirror creation. Uses a counter instead
+  // of a boolean so nested callers don't prematurely clear the guard.
+  int processing_depth_ = 0;
 
   // Whether a mirror sync is already scheduled.
   bool mirror_sync_pending_ = false;

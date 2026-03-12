@@ -67,14 +67,11 @@ void SessionStartupPref::RegisterProfilePrefs(
 
 // static
 SessionStartupPref::Type SessionStartupPref::GetDefaultStartupType() {
-#if BUILDFLAG(IS_CHROMEOS)
+#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_MAC)
+  // Always restore the previous session by default (Arc-like behavior).
   return SessionStartupPref::LAST;
 #else
-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC)
-  if (features::kSetDefaultToContinueSession.Get()) {
-    return SessionStartupPref::LAST;
-  }
-#endif
   return SessionStartupPref::DEFAULT;
 #endif
 }
@@ -121,8 +118,14 @@ SessionStartupPref SessionStartupPref::GetStartupPref(
     const PrefService* prefs) {
   DCHECK(prefs);
 
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC)
+  // Always restore the previous session (Arc-like behavior), regardless
+  // of the saved pref value.
+  SessionStartupPref pref(SessionStartupPref::LAST);
+#else
   SessionStartupPref pref(
       PrefValueToType(prefs->GetInteger(prefs::kRestoreOnStartup)));
+#endif
 
   // Always load the urls, even if the pref type isn't URLS. This way the
   // preferences panels can show the user their last choice.

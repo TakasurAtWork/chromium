@@ -21,6 +21,12 @@
 #include "chrome/browser/ui/thumbnails/thumbnail_image.h"
 #include "chrome/browser/ui/thumbnails/thumbnail_tab_helper.h"
 #include "components/collaboration/public/messaging/messaging_backend_service.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/tabs/tab_pool/mirror_tab_data.h"
+#include "chrome/browser/ui/tabs/tab_pool/tab_pool_service.h"
+#include "chrome/browser/ui/tabs/tab_pool/tab_pool_service_factory.h"
+#include "components/sessions/content/session_tab_helper.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/web_contents.h"
 
@@ -87,6 +93,39 @@ TabData TabData::FromTabInterface(tabs::TabInterface* tab_interface) {
 
   tab_data.collaboration_messaging = GetCollaborationMessage(tab_interface);
 
+  // Check if this tab is a mirror tab or active in another window.
+  content::WebContents* contents_for_pool = tab_interface->GetContents();
+  tab_pool::MirrorTabData* mirror =
+      contents_for_pool
+          ? tab_pool::MirrorTabData::FromWebContents(contents_for_pool)
+          : nullptr;
+  if (mirror) {
+    // Override title and favicon with source tab data.
+    tab_data.title = mirror->source_title();
+    if (!mirror->source_favicon().IsEmpty()) {
+      tab_data.favicon = mirror->source_favicon();
+    }
+    tab_data.active_in_other_window = true;
+  } else {
+    BrowserWindowInterface* browser_window =
+        tab_interface->GetBrowserWindowInterface();
+    if (browser_window) {
+      Profile* profile =
+          Profile::FromBrowserContext(browser_window->GetProfile());
+      tab_pool::TabPoolService* pool_service =
+          tab_pool::TabPoolServiceFactory::GetForProfile(profile);
+      if (pool_service) {
+        SessionID tab_id =
+            sessions::SessionTabHelper::IdForTab(contents_for_pool);
+        if (tab_id.is_valid()) {
+          tab_data.active_in_other_window =
+              pool_service->IsTabActiveInOtherWindow(
+                  tab_id, browser_window->GetSessionID());
+        }
+      }
+    }
+  }
+
   return tab_data;
 }
 
@@ -116,7 +155,8 @@ bool TabData::operator==(const TabData& other) const {
          last_committed_url == other.last_committed_url &&
          alert_state == other.alert_state && pinned == other.pinned &&
          blocked == other.blocked && thumbnail == other.thumbnail &&
-         tab_resource_usage == other.tab_resource_usage;
+         tab_resource_usage == other.tab_resource_usage &&
+         active_in_other_window == other.active_in_other_window;
 }
 
 TabDataObserver::TabDataObserver(TabInterface* tab_interface)

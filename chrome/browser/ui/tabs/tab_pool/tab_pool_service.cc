@@ -1,0 +1,585 @@
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "chrome/browser/ui/tabs/tab_pool/tab_pool_service.h"
+
+#include "base/logging.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/sessions/session_restore.h"
+#include "chrome/browser/ui/browser.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+#include "chrome/browser/ui/tabs/tab_enums.h"
+#include "chrome/browser/ui/tabs/tab_pool/mirror_tab_data.h"
+#include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "components/sessions/content/session_tab_helper.h"
+#include "content/public/browser/web_contents.h"
+
+namespace tab_pool {
+
+TabPoolService::TabPoolService(Profile* profile) : profile_(profile) {
+  LOG(ERROR) << "[TabPool] Service created for profile=" << profile;
+
+  // Observe all existing browser windows for this profile.
+  ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
+      [this](BrowserWindowInterface* browser) {
+        OnBrowserCreated(browser);
+        return true;
+      });
+
+  LOG(ERROR) << "[TabPool] After init, tracked_windows="
+             << window_tab_strip_map_.size();
+
+  // Start observing for new browser windows.
+  browser_collection_observation_.Observe(
+      GlobalBrowserCollection::GetInstance());
+}
+
+TabPoolService::~TabPoolService() = default;
+
+void TabPoolService::Shutdown() {
+  // Cancel any pending deferred tasks.
+  weak_factory_.InvalidateWeakPtrs();
+
+  // Stop observing browser collection.
+  browser_collection_observation_.Reset();
+
+  // Remove ourselves as observer from all tracked tab strips.
+  for (const auto& [tab_strip, window_id] : window_tab_strip_map_) {
+    tab_strip->RemoveObserver(this);
+  }
+  window_tab_strip_map_.clear();
+  tab_active_window_map_.clear();
+}
+
+std::optional<SessionID> TabPoolService::GetActiveWindowForTab(
+    SessionID tab_id) const {
+  auto it = tab_active_window_map_.find(tab_id);
+  if (it != tab_active_window_map_.end()) {
+    return it->second;
+  }
+  return std::nullopt;
+}
+
+bool TabPoolService::IsTabActiveInOtherWindow(SessionID tab_id,
+                                              SessionID window_id) const {
+  auto it = tab_active_window_map_.find(tab_id);
+  if (it != tab_active_window_map_.end()) {
+    return it->second != window_id;
+  }
+  return false;
+}
+
+bool TabPoolService::TransferTabToWindow(
+    content::WebContents* mirror_contents,
+    TabStripModel* target_tab_strip) {
+  if (is_processing_) {
+    return false;
+  }
+
+  MirrorTabData* mirror_data =
+      MirrorTabData::FromWebContents(mirror_contents);
+  if (!mirror_data) {
+    return false;
+  }
+
+  SessionID source_tab_id = mirror_data->source_tab_id();
+  SessionID source_window_id = mirror_data->source_window_id();
+
+  // Find the source tab strip that owns the real tab.
+  TabStripModel* source_tab_strip = nullptr;
+  for (const auto& [tab_strip, window_id] : window_tab_strip_map_) {
+    if (window_id == source_window_id) {
+      source_tab_strip = tab_strip;
+      break;
+    }
+  }
+
+  if (!source_tab_strip) {
+    return false;
+  }
+
+  // Find the real tab by session ID.
+  int source_index = -1;
+  for (int i = 0; i < source_tab_strip->count(); ++i) {
+    content::WebContents* contents = source_tab_strip->GetWebContentsAt(i);
+    if (!contents || MirrorTabData::IsMirrorTab(contents)) {
+      continue;
+    }
+    SessionID tab_id = sessions::SessionTabHelper::IdForTab(contents);
+    if (tab_id == source_tab_id) {
+      source_index = i;
+      break;
+    }
+  }
+
+  if (source_index == -1) {
+    return false;
+  }
+
+  // Find the mirror tab's index in the target strip.
+  int mirror_index = target_tab_strip->GetIndexOfWebContents(mirror_contents);
+  if (mirror_index == TabStripModel::kNoTab) {
+    return false;
+  }
+
+  is_processing_ = true;
+
+  // Remove all mirrors for this source tab across all windows.
+  RemoveMirrorsForTab(source_tab_id);
+
+  // Detach the real tab from the source window.
+  std::unique_ptr<tabs::TabModel> real_tab =
+      source_tab_strip->DetachTabAtForInsertion(source_index);
+
+  // Insert the real tab into the target window.
+  target_tab_strip->InsertDetachedTabAt(
+      mirror_index, std::move(real_tab),
+      ADD_ACTIVE | ADD_INHERIT_OPENER);
+
+  is_processing_ = false;
+
+  // Schedule deferred mirror sync to update all windows.
+  ScheduleMirrorSync();
+
+  return true;
+}
+
+void TabPoolService::AddObserver(TabPoolObserver* observer) {
+  observers_.AddObserver(observer);
+}
+
+void TabPoolService::RemoveObserver(TabPoolObserver* observer) {
+  observers_.RemoveObserver(observer);
+}
+
+void TabPoolService::OnBrowserCreated(BrowserWindowInterface* browser) {
+  LOG(ERROR) << "[TabPool] OnBrowserCreated: profile=" << browser->GetProfile()
+             << " expected=" << profile_
+             << " type=" << static_cast<int>(browser->GetType())
+             << " session=" << browser->GetSessionID().id();
+
+  if (browser->GetProfile() != profile_ ||
+      browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
+    return;
+  }
+
+  TabStripModel* tab_strip_model = browser->GetTabStripModel();
+  SessionID window_id = browser->GetSessionID();
+  window_tab_strip_map_.insert_or_assign(tab_strip_model, window_id);
+  tab_strip_model->AddObserver(this);
+
+  LOG(ERROR) << "[TabPool] Registered window " << window_id.id()
+             << " total_windows=" << window_tab_strip_map_.size()
+             << " tab_count=" << tab_strip_model->count();
+
+  // Record the currently active tab in this window.
+  if (tab_strip_model->active_index() != TabStripModel::kNoTab) {
+    content::WebContents* active_contents =
+        tab_strip_model->GetActiveWebContents();
+    if (active_contents) {
+      SessionID tab_id =
+          sessions::SessionTabHelper::IdForTab(active_contents);
+      if (tab_id.is_valid()) {
+        tab_active_window_map_.insert_or_assign(tab_id, window_id);
+      }
+    }
+  }
+
+  // Schedule deferred mirror sync — don't create mirrors synchronously
+  // because the window may be mid-session-restore.
+  ScheduleMirrorSync();
+}
+
+void TabPoolService::OnBrowserClosed(BrowserWindowInterface* browser) {
+  if (browser->GetProfile() != profile_ ||
+      browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
+    return;
+  }
+
+  TabStripModel* tab_strip_model = browser->GetTabStripModel();
+  SessionID window_id = browser->GetSessionID();
+
+  LOG(ERROR) << "[TabPool] OnBrowserClosed: window " << window_id.id();
+
+  // Remove mirrors from this window before we lose track of it.
+  // Use is_processing_ guard to prevent observer re-entrancy.
+  is_processing_ = true;
+  RemoveMirrorsFromWindow(tab_strip_model);
+  is_processing_ = false;
+
+  // Stop observing this tab strip.
+  tab_strip_model->RemoveObserver(this);
+
+  // Remove from our tracking map.
+  window_tab_strip_map_.erase(tab_strip_model);
+
+  // Clean up active window tracking for tabs that were in this window.
+  std::erase_if(tab_active_window_map_, [&window_id](const auto& entry) {
+    return entry.second == window_id;
+  });
+
+  // Schedule mirror sync so remaining windows remove stale mirrors.
+  ScheduleMirrorSync();
+}
+
+void TabPoolService::OnTabStripModelChanged(
+    TabStripModel* tab_strip_model,
+    const TabStripModelChange& change,
+    const TabStripSelectionChange& selection) {
+  if (is_processing_) {
+    return;
+  }
+
+  // Find the window ID for this tab strip.
+  auto window_it = window_tab_strip_map_.find(tab_strip_model);
+  if (window_it == window_tab_strip_map_.end()) {
+    return;
+  }
+  SessionID window_id = window_it->second;
+
+  // Handle new tabs being inserted — schedule mirror sync.
+  if (change.type() == TabStripModelChange::kInserted) {
+    for (const auto& inserted_tab : change.GetInsert()->contents) {
+      if (inserted_tab.contents &&
+          !MirrorTabData::IsMirrorTab(inserted_tab.contents)) {
+        LOG(ERROR) << "[TabPool] Real tab inserted in window " << window_id.id()
+                   << ", scheduling mirror sync";
+        ScheduleMirrorSync();
+        break;
+      }
+    }
+  }
+
+  // Handle tab removal.
+  if (change.type() == TabStripModelChange::kRemoved) {
+    for (const auto& removed_tab : change.GetRemove()->contents) {
+      if (!removed_tab.contents) {
+        continue;
+      }
+
+      MirrorTabData* mirror_data =
+          MirrorTabData::FromWebContents(removed_tab.contents);
+      if (mirror_data) {
+        // A mirror tab was closed by the user. Close the real source tab
+        // and all other mirrors for it (unified pool behavior).
+        SessionID source_tab_id = mirror_data->source_tab_id();
+        LOG(ERROR) << "[TabPool] Mirror closed in window " << window_id.id()
+                   << ", closing source tab " << source_tab_id.id();
+        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE,
+            base::BindOnce(&TabPoolService::CloseRealTabAndMirrors,
+                           weak_factory_.GetWeakPtr(), source_tab_id));
+      } else {
+        // A real tab was removed. Clean up tracking and mirrors.
+        SessionID tab_id =
+            sessions::SessionTabHelper::IdForTab(removed_tab.contents);
+        if (tab_id.is_valid()) {
+          auto active_it = tab_active_window_map_.find(tab_id);
+          if (active_it != tab_active_window_map_.end() &&
+              active_it->second == window_id) {
+            tab_active_window_map_.erase(active_it);
+          }
+        }
+        LOG(ERROR) << "[TabPool] Real tab removed from window "
+                   << window_id.id() << ", scheduling mirror sync";
+        ScheduleMirrorSync();
+      }
+    }
+  }
+
+  // Handle active tab change.
+  if (selection.active_tab_changed() && selection.new_contents) {
+    // Check if the newly activated tab is a mirror — if so, transfer.
+    // But only if the user deliberately clicked the mirror, not if it
+    // auto-activated because the previous tab was closed/removed.
+    bool was_auto_activated =
+        (change.type() == TabStripModelChange::kRemoved);
+
+    MirrorTabData* mirror_data =
+        MirrorTabData::FromWebContents(selection.new_contents);
+    if (mirror_data && !was_auto_activated) {
+      LOG(ERROR) << "[TabPool] Mirror tab clicked, scheduling transfer";
+      content::WebContents* mirror = selection.new_contents;
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE,
+          base::BindOnce(
+              [](base::WeakPtr<TabPoolService> service,
+                 content::WebContents* mirror_contents,
+                 TabStripModel* target_strip) {
+                if (service) {
+                  service->TransferTabToWindow(mirror_contents, target_strip);
+                }
+              },
+              weak_factory_.GetWeakPtr(), mirror, tab_strip_model));
+      return;
+    }
+
+    // Normal tab activation — update tracking.
+    SessionID new_tab_id =
+        sessions::SessionTabHelper::IdForTab(selection.new_contents);
+    if (new_tab_id.is_valid()) {
+      std::optional<SessionID> old_window_id;
+      auto existing = tab_active_window_map_.find(new_tab_id);
+      if (existing != tab_active_window_map_.end()) {
+        old_window_id = existing->second;
+      }
+
+      tab_active_window_map_.insert_or_assign(new_tab_id, window_id);
+
+      if (!old_window_id.has_value() || *old_window_id != window_id) {
+        for (TabPoolObserver& observer : observers_) {
+          observer.OnTabActiveWindowChanged(new_tab_id, old_window_id,
+                                            window_id);
+        }
+      }
+    }
+
+    // Clear the old active tab from this window's entry if it was tracked.
+    if (selection.old_contents &&
+        !MirrorTabData::IsMirrorTab(selection.old_contents)) {
+      SessionID old_tab_id =
+          sessions::SessionTabHelper::IdForTab(selection.old_contents);
+      if (old_tab_id.is_valid()) {
+        auto old_it = tab_active_window_map_.find(old_tab_id);
+        if (old_it != tab_active_window_map_.end() &&
+            old_it->second == window_id) {
+          tab_active_window_map_.erase(old_it);
+        }
+      }
+    }
+  }
+}
+
+void TabPoolService::ScheduleMirrorSync() {
+  if (mirror_sync_pending_) {
+    return;
+  }
+  mirror_sync_pending_ = true;
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(&TabPoolService::SyncAllMirrors,
+                                weak_factory_.GetWeakPtr()));
+}
+
+void TabPoolService::SyncAllMirrors() {
+  mirror_sync_pending_ = false;
+
+  // Don't create/destroy mirror tabs while session restore is still in
+  // progress — modifying the tab strip during restore causes view hierarchy
+  // inconsistencies that crash the paint system. Re-schedule for later.
+  if (SessionRestore::IsRestoring(profile_)) {
+    LOG(ERROR) << "[TabPool] SyncAllMirrors deferred — session restore active";
+    ScheduleMirrorSync();
+    return;
+  }
+
+  if (window_tab_strip_map_.size() < 2) {
+    return;
+  }
+
+  LOG(ERROR) << "[TabPool] SyncAllMirrors: " << window_tab_strip_map_.size()
+             << " windows";
+
+  is_processing_ = true;
+
+  // Build a set of all real tab IDs across all windows, and which window
+  // they belong to.
+  struct RealTabInfo {
+    SessionID tab_id;
+    SessionID window_id;
+    raw_ptr<TabStripModel> tab_strip;
+    int index;
+    std::u16string title;
+  };
+  std::vector<RealTabInfo> real_tabs;
+
+  for (const auto& [tab_strip, window_id] : window_tab_strip_map_) {
+    for (int i = 0; i < tab_strip->count(); ++i) {
+      content::WebContents* contents = tab_strip->GetWebContentsAt(i);
+      if (!contents || MirrorTabData::IsMirrorTab(contents)) {
+        continue;
+      }
+      SessionID tab_id = sessions::SessionTabHelper::IdForTab(contents);
+      if (!tab_id.is_valid()) {
+        continue;
+      }
+      real_tabs.push_back(
+          {tab_id, window_id, tab_strip, i, contents->GetTitle()});
+    }
+  }
+
+  LOG(ERROR) << "[TabPool] Found " << real_tabs.size() << " real tabs";
+
+  // Collect pending operations: removals and creations. We'll execute
+  // removals synchronously (safe since they reduce the view count) and
+  // post each mirror creation as a separate task to let the paint system
+  // settle between view hierarchy additions.
+  struct PendingMirrorCreate {
+    SessionID target_window_id;
+    SessionID source_window_id;
+    SessionID source_tab_id;
+    int source_index;
+    std::u16string title;
+  };
+  std::vector<PendingMirrorCreate> pending_creates;
+
+  for (const auto& [tab_strip, window_id] : window_tab_strip_map_) {
+    // Build set of tab IDs that should have mirrors in this window.
+    std::set<SessionID> expected_mirrors;
+    for (const auto& info : real_tabs) {
+      if (info.window_id != window_id) {
+        expected_mirrors.insert(info.tab_id);
+      }
+    }
+
+    // Remove stale mirrors (mirrors for tabs that no longer exist or are
+    // now in this window).
+    for (int i = tab_strip->count() - 1; i >= 0; --i) {
+      content::WebContents* contents = tab_strip->GetWebContentsAt(i);
+      MirrorTabData* data =
+          contents ? MirrorTabData::FromWebContents(contents) : nullptr;
+      if (data) {
+        if (expected_mirrors.count(data->source_tab_id()) == 0) {
+          LOG(ERROR) << "[TabPool] Removing stale mirror in window "
+                     << window_id.id();
+          tab_strip->CloseWebContentsAt(i, TabCloseTypes::CLOSE_NONE);
+        } else {
+          // Mirror exists and is valid — remove from expected so we
+          // don't create a duplicate.
+          expected_mirrors.erase(data->source_tab_id());
+        }
+      }
+    }
+
+    // Collect missing mirrors for deferred creation.
+    for (const auto& needed_id : expected_mirrors) {
+      for (const auto& info : real_tabs) {
+        if (info.tab_id == needed_id) {
+          pending_creates.push_back(
+              {window_id, info.window_id, info.tab_id, info.index,
+               info.title});
+          break;
+        }
+      }
+    }
+  }
+
+  is_processing_ = false;
+
+  // Post each mirror creation as a separate task so the view/paint system
+  // can process each addition independently without hierarchy conflicts.
+  for (const auto& op : pending_creates) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(&TabPoolService::CreateSingleMirror,
+                       weak_factory_.GetWeakPtr(), op.target_window_id,
+                       op.source_window_id, op.source_tab_id,
+                       op.source_index, op.title));
+  }
+
+  if (pending_creates.empty()) {
+    for (TabPoolObserver& observer : observers_) {
+      observer.OnTabPoolChanged();
+    }
+  }
+}
+
+void TabPoolService::CreateSingleMirror(SessionID target_window_id,
+                                        SessionID source_window_id,
+                                        SessionID source_tab_id,
+                                        int source_index,
+                                        const std::u16string& title) {
+  // Find the target tab strip by window ID.
+  TabStripModel* target_strip = nullptr;
+  for (const auto& [tab_strip, window_id] : window_tab_strip_map_) {
+    if (window_id == target_window_id) {
+      target_strip = tab_strip;
+      break;
+    }
+  }
+  if (!target_strip) {
+    return;  // Window was closed since we scheduled this.
+  }
+
+  // Check if a mirror for this source tab already exists in the target window.
+  for (int i = 0; i < target_strip->count(); ++i) {
+    content::WebContents* contents = target_strip->GetWebContentsAt(i);
+    MirrorTabData* data =
+        contents ? MirrorTabData::FromWebContents(contents) : nullptr;
+    if (data && data->source_tab_id() == source_tab_id) {
+      return;  // Mirror already exists, skip.
+    }
+  }
+
+  is_processing_ = true;
+
+  content::WebContents::CreateParams params(profile_);
+  std::unique_ptr<content::WebContents> mirror =
+      content::WebContents::Create(params);
+  MirrorTabData::CreateForWebContents(mirror.get(), source_window_id,
+                                      source_tab_id, source_index, title,
+                                      ui::ImageModel());
+  LOG(ERROR) << "[TabPool] Creating mirror in window "
+             << target_window_id.id() << " for tab " << source_tab_id.id();
+  target_strip->InsertWebContentsAt(target_strip->count(), std::move(mirror),
+                                    ADD_NONE);
+
+  is_processing_ = false;
+
+  for (TabPoolObserver& observer : observers_) {
+    observer.OnTabPoolChanged();
+  }
+}
+
+void TabPoolService::CloseRealTabAndMirrors(SessionID source_tab_id) {
+  is_processing_ = true;
+
+  // First remove all mirrors for this tab across all windows.
+  RemoveMirrorsForTab(source_tab_id);
+
+  // Then find and close the real tab.
+  for (const auto& [tab_strip, window_id] : window_tab_strip_map_) {
+    for (int i = tab_strip->count() - 1; i >= 0; --i) {
+      content::WebContents* contents = tab_strip->GetWebContentsAt(i);
+      if (!contents || MirrorTabData::IsMirrorTab(contents)) {
+        continue;
+      }
+      SessionID tab_id = sessions::SessionTabHelper::IdForTab(contents);
+      if (tab_id == source_tab_id) {
+        LOG(ERROR) << "[TabPool] Closing real tab " << source_tab_id.id()
+                   << " in window " << window_id.id();
+        tab_strip->CloseWebContentsAt(i, TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
+        is_processing_ = false;
+        return;
+      }
+    }
+  }
+
+  is_processing_ = false;
+}
+
+void TabPoolService::RemoveMirrorsForTab(SessionID source_tab_id) {
+  for (const auto& [tab_strip, window_id] : window_tab_strip_map_) {
+    for (int i = tab_strip->count() - 1; i >= 0; --i) {
+      content::WebContents* contents = tab_strip->GetWebContentsAt(i);
+      MirrorTabData* data =
+          contents ? MirrorTabData::FromWebContents(contents) : nullptr;
+      if (data && data->source_tab_id() == source_tab_id) {
+        tab_strip->CloseWebContentsAt(i, TabCloseTypes::CLOSE_NONE);
+      }
+    }
+  }
+}
+
+void TabPoolService::RemoveMirrorsFromWindow(TabStripModel* tab_strip) {
+  for (int i = tab_strip->count() - 1; i >= 0; --i) {
+    content::WebContents* contents = tab_strip->GetWebContentsAt(i);
+    if (contents && MirrorTabData::IsMirrorTab(contents)) {
+      tab_strip->CloseWebContentsAt(i, TabCloseTypes::CLOSE_NONE);
+    }
+  }
+}
+
+}  // namespace tab_pool

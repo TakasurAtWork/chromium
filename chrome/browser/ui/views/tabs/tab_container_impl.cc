@@ -846,7 +846,12 @@ void TabContainerImpl::PaintChildren(const views::PaintInfo& paint_info) {
 
   UpdateZOrderCacheIfDirty();
   for (const auto& child : z_ordered_children_cache_) {
-    child.view()->Paint(paint_info);
+    // Skip children with their own compositing layer — they are painted
+    // by the compositor independently, not through the parent's paint walk.
+    // This matches the standard View::RecursivePaintHelper behavior.
+    if (!child.view()->layer()) {
+      child.view()->Paint(paint_info);
+    }
   }
 }
 

@@ -24,6 +24,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
+#include "ui/compositor/layer.h"
 #include "cc/paint/paint_flags.h"
 #include "cc/paint/paint_recorder.h"
 #include "cc/paint/paint_shader.h"
@@ -792,7 +793,14 @@ void Tab::PaintChildren(const views::PaintInfo& info) {
 }
 
 void Tab::OnPaint(gfx::Canvas* canvas) {
-  tab_style_views()->PaintTab(canvas);
+  // Mirror tabs (active in another window) are painted with reduced opacity.
+  if (data_.active_in_other_window) {
+    canvas->SaveLayerAlpha(0x99);  // ~60% opacity
+    tab_style_views()->PaintTab(canvas);
+    canvas->Restore();
+  } else {
+    tab_style_views()->PaintTab(canvas);
+  }
 }
 
 void Tab::AddedToWidget() {
@@ -1363,6 +1371,12 @@ void Tab::OnTabDataChanged(TabChangeType tab_change_type,
     if (tab_group->GetFirstTab() == tab_handle_.Get()) {
       controller_->OnGroupContentsChanged(group_id);
     }
+  }
+
+  // Mirror tabs (active in another window) are repainted with reduced
+  // opacity in OnPaint — no layer needed.
+  if (old.active_in_other_window != data_.active_in_other_window) {
+    SchedulePaint();
   }
 
   DeprecatedLayoutImmediately();

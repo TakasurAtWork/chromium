@@ -1,0 +1,29 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+source_set("tab_pool") {
+  sources = [
+    "mirror_tab_data.cc",
+    "mirror_tab_data.h",
+    "tab_pool_service.cc",
+    "tab_pool_service.h",
+    "tab_pool_service_factory.cc",
+    "tab_pool_service_factory.h",
+  ]
+
+  deps = [
+    "//base",
+    "//chrome/browser/profiles:profile",
+    "//chrome/browser/sessions",
+    "//chrome/browser/ui/browser_window",
+    "//chrome/browser/ui/tabs:tab_strip_model_observer",
+    "//components/keyed_service/core",
+    "//components/sessions",
+    "//components/tabs:public",
+    "//content/public/browser",
+    "//ui/base",
+  ]
+
+  public_deps = [ "//chrome/browser:browser_public_dependencies" ]
+}

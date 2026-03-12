@@ -744,11 +744,9 @@ StartupBrowserCreatorImpl::DetermineBrowserOpenBehavior(
   }
 
   if (pref.ShouldRestoreLastSession()) {
-    // Don't perform a session restore on a post-crash launch, as this could
-    // cause a crash loop.
-    if (!(options & IS_POST_CRASH_LAUNCH)) {
-      return BrowserOpenBehavior::SYNCHRONOUS_RESTORE;
-    }
+    // Always restore the previous session, even after a crash.
+    // Arc-like behavior: the session is always restored automatically.
+    return BrowserOpenBehavior::SYNCHRONOUS_RESTORE;
   }
 
   return BrowserOpenBehavior::NEW;

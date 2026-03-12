@@ -65,6 +65,10 @@ struct TabData {
   bool pinned = false;
   bool blocked = false;
 
+  // Tab pool properties:
+  // True if this tab is currently active in another browser window.
+  bool active_in_other_window = false;
+
   scoped_refptr<ThumbnailImage> thumbnail;
   scoped_refptr<const TabResourceUsage> tab_resource_usage;
   base::WeakPtr<tab_groups::CollaborationMessagingTabData>

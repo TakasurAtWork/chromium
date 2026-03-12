@@ -432,27 +432,43 @@ IN_PROC_BROWSER_TEST_F(TabPoolServiceBrowserTest,
 }
 
 IN_PROC_BROWSER_TEST_F(TabPoolServiceBrowserTest,
-                       ObserverOnTabActiveWindowChangedFired) {
+                       ObserverOnTabActiveWindowChangedOnTransfer) {
   TabPoolService* service = GetService();
   ASSERT_NE(service, nullptr);
+
+  // Need two windows for a transfer to trigger window change notification.
+  Browser* second = CreateSecondBrowser();
+  FlushTasks();
+
+  TabStripModel* model1 = browser()->tab_strip_model();
+  TabStripModel* model2 = second->tab_strip_model();
+
+  // Find a mirror in window 2 for a real tab in window 1.
+  content::WebContents* real_tab = nullptr;
+  SessionID real_tab_id = SessionID::InvalidValue();
+  for (int i = 0; i < model1->count(); ++i) {
+    content::WebContents* c = model1->GetWebContentsAt(i);
+    if (c && !MirrorTabData::IsMirrorTab(c)) {
+      real_tab = c;
+      real_tab_id = sessions::SessionTabHelper::IdForTab(c);
+      break;
+    }
+  }
+  ASSERT_NE(real_tab, nullptr);
+  ASSERT_TRUE(real_tab_id.is_valid());
+
+  content::WebContents* mirror = FindMirrorForSourceTab(model2, real_tab_id);
+  ASSERT_NE(mirror, nullptr);
 
   MockTabPoolObserver observer;
   service->AddObserver(&observer);
 
-  // Add a second tab and switch to it — should trigger active window changed.
-  chrome::AddTabAt(browser(), GURL("about:blank"), /*index=*/-1,
-                   /*foreground=*/false);
-  FlushTasks();
-
-  TabStripModel* model = browser()->tab_strip_model();
-  ASSERT_GE(model->count(), 2);
-
-  // Expect notification when we activate the new tab.
+  // Transferring a tab to another window should fire OnTabActiveWindowChanged.
   EXPECT_CALL(observer, OnTabActiveWindowChanged(testing::_, testing::_,
                                                  testing::_))
       .Times(testing::AtLeast(1));
 
-  model->ActivateTabAt(1);
+  service->TransferTabToWindow(mirror, model2);
   FlushTasks();
 
   service->RemoveObserver(&observer);

@@ -379,6 +379,12 @@ void TabPoolService::SyncAllMirrors() {
   }
 
   if (window_tab_strip_map_.size() < 2) {
+    // Only one (or zero) windows — remove any stale mirrors from it.
+    if (window_tab_strip_map_.size() == 1) {
+      ++processing_depth_;
+      RemoveMirrorsFromWindow(window_tab_strip_map_.begin()->first);
+      --processing_depth_;
+    }
     return;
   }
 

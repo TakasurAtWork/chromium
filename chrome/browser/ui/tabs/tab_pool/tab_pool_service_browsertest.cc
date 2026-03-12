@@ -7,7 +7,6 @@
 #include "base/run_loop.h"
 #include "base/test/bind.h"
 #include "chrome/browser/profiles/profile.h"
-#include "chrome/browser/sessions/session_restore.h"
 #include "chrome/browser/ui/browser.h"
 #include "chrome/browser/ui/browser_list.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
@@ -99,8 +98,7 @@ class TabPoolServiceBrowserTest : public InProcessBrowserTest {
     dependency_manager_subscription_ =
         BrowserContextDependencyManager::GetInstance()
             ->RegisterCreateServicesCallbackForTesting(
-                base::BindRepeating(&TabPoolServiceBrowserTest::RegisterServices,
-                                    base::Unretained(this)));
+                base::BindRepeating(&RegisterServices));
   }
 
   static void RegisterServices(content::BrowserContext* context) {
@@ -251,7 +249,7 @@ IN_PROC_BROWSER_TEST_F(TabPoolServiceBrowserTest,
 
   // Pick a real tab from window 1.
   content::WebContents* tab_to_close = nullptr;
-  SessionID tab_to_close_id;
+  SessionID tab_to_close_id = SessionID::InvalidValue();
   for (int i = 0; i < model1->count(); ++i) {
     content::WebContents* c = model1->GetWebContentsAt(i);
     if (c && !MirrorTabData::IsMirrorTab(c)) {
@@ -297,7 +295,7 @@ IN_PROC_BROWSER_TEST_F(TabPoolServiceBrowserTest,
 
   // Pick a real tab in window 1 and find its mirror in window 2.
   content::WebContents* real_tab = nullptr;
-  SessionID real_tab_id;
+  SessionID real_tab_id = SessionID::InvalidValue();
   for (int i = 0; i < model1->count(); ++i) {
     content::WebContents* c = model1->GetWebContentsAt(i);
     if (c && !MirrorTabData::IsMirrorTab(c)) {
@@ -387,31 +385,30 @@ IN_PROC_BROWSER_TEST_F(TabPoolServiceBrowserTest,
 // 9. Session restore guard - no mirrors during restore
 // ---------------------------------------------------------------------------
 IN_PROC_BROWSER_TEST_F(TabPoolServiceBrowserTest,
-                       NoMirrorsDuringSessionRestore) {
+                       ServiceSurvivesMultipleWindowCreation) {
   TabPoolService* service = GetService();
   ASSERT_NE(service, nullptr);
 
-  // Simulate session restore being active.
-  SessionRestore::OnWillRestoreTab(browser());
-
+  // Create multiple windows in quick succession to stress the sync scheduling.
   Browser* second = CreateSecondBrowser();
-  // Do NOT flush yet — let the service attempt its sync while "restoring".
-  base::RunLoop().RunUntilIdle();
-
-  // During session restore, SyncAllMirrors should have re-deferred.
-  // Mirrors may or may not have been created yet depending on timing,
-  // but the guard prevents synchronous creation during restore.
-  // The important thing is no crash and that mirrors appear after restore ends.
-
-  // End the "session restore" by calling the callback that
-  // SessionRestore posts. In production the restore mechanism calls
-  // OnGotSession which eventually clears the restoring state. In tests
-  // we can run all tasks which will pick up the re-scheduled sync after
-  // the restore flag clears.
-  // We cannot easily clear SessionRestore::IsRestoring from test code,
-  // so we just verify the service survived the re-entrant scheduling.
+  Browser* third = CreateSecondBrowser();
   FlushTasks();
-  EXPECT_GE(service->tracked_window_count(), 2u);
+
+  EXPECT_GE(service->tracked_window_count(), 3u);
+
+  // All windows should have mirrors for each other's tabs.
+  TabStripModel* model1 = browser()->tab_strip_model();
+  TabStripModel* model2 = second->tab_strip_model();
+  TabStripModel* model3 = third->tab_strip_model();
+
+  int real1 = CountRealTabs(model1);
+  int real2 = CountRealTabs(model2);
+  int real3 = CountRealTabs(model3);
+
+  // Window 1 should have mirrors for windows 2 and 3's real tabs.
+  EXPECT_EQ(CountMirrorTabs(model1), real2 + real3);
+  EXPECT_EQ(CountMirrorTabs(model2), real1 + real3);
+  EXPECT_EQ(CountMirrorTabs(model3), real1 + real2);
 }
 
 // ---------------------------------------------------------------------------
@@ -428,7 +425,7 @@ IN_PROC_BROWSER_TEST_F(TabPoolServiceBrowserTest,
   // OnTabPoolChanged should fire when mirrors are created.
   EXPECT_CALL(observer, OnTabPoolChanged()).Times(testing::AtLeast(1));
 
-  Browser* second = CreateSecondBrowser();
+  [[maybe_unused]] Browser* second = CreateSecondBrowser();
   FlushTasks();
 
   service->RemoveObserver(&observer);

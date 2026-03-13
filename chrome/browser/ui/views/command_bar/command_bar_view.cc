@@ -22,6 +22,7 @@
 #include "third_party/metrics_proto/omnibox_event.pb.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/color/color_id.h"
+#include "ui/compositor/layer.h"
 #include "ui/gfx/canvas.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/views/background.h"
@@ -130,6 +131,11 @@ CommandBarView::CommandBarView(Browser* browser) : browser_(browser) {
   SetLayoutManager(std::make_unique<views::FillLayout>());
   SetVisible(false);
 
+  // Paint to a compositor layer so the command bar overlays all other views
+  // without being constrained by BrowserView's layout manager.
+  SetPaintToLayer();
+  layer()->SetFillsBoundsOpaquely(false);
+
   // Scrim (semi-transparent background).
   scrim_ = AddChildView(std::make_unique<views::View>());
   scrim_->SetBackground(views::CreateSolidBackground(kScrimColor));
@@ -175,6 +181,10 @@ CommandBarView::~CommandBarView() {
 }
 
 void CommandBarView::Show() {
+  // Size to fill the entire parent (BrowserView).
+  if (parent()) {
+    SetBoundsRect(parent()->GetLocalBounds());
+  }
   SetVisible(true);
   textfield_->SetText(u"");
   textfield_->RequestFocus();

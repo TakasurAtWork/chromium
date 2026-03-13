@@ -23,7 +23,9 @@
 #include "build/build_config.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/actor/ui/actor_overlay_web_view.h"
+#include "base/task/sequenced_task_runner.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/ui/browser_finder.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/defaults.h"
 #include "chrome/browser/devtools/devtools_window.h"
@@ -638,9 +640,22 @@ bool BrowserCommandController::ExecuteCommandWithDisposition(
                                /*extra_diagnostics=*/"");
       break;
     // Window management commands
-    case IDC_NEW_WINDOW:
+    case IDC_NEW_WINDOW: {
       NewWindow(browser_);
+      // Show command bar in the new window instead of showing the NTP.
+      Browser* new_browser = chrome::FindLastActive();
+      if (new_browser && new_browser != browser_) {
+        BrowserView* new_view =
+            BrowserView::GetBrowserViewForBrowser(new_browser);
+        if (new_view) {
+          base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+              FROM_HERE,
+              base::BindOnce(&BrowserView::ShowCommandBar,
+                             new_view->GetAsWeakPtr()));
+        }
+      }
       break;
+    }
     case IDC_NEW_INCOGNITO_WINDOW:
       NewIncognitoWindow(profile());
       break;

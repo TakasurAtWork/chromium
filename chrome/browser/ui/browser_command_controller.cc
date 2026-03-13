@@ -24,6 +24,7 @@
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/actor/ui/actor_overlay_web_view.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/defaults.h"
 #include "chrome/browser/devtools/devtools_window.h"
 #include "chrome/browser/devtools/features.h"
@@ -648,7 +649,14 @@ bool BrowserCommandController::ExecuteCommandWithDisposition(
       CloseWindow(browser_);
       break;
     case IDC_NEW_TAB: {
-      NewTab(browser_);
+      // Show the Arc-like command bar overlay instead of opening a new tab.
+      BrowserView* browser_view =
+          BrowserView::GetBrowserViewForBrowser(browser_);
+      if (browser_view) {
+        browser_view->ShowCommandBar();
+      } else {
+        NewTab(browser_);
+      }
       break;
     }
     case IDC_NEW_TAB_TO_RIGHT: {

@@ -99,6 +99,10 @@ class VerticalTabStripRegionView;
 class WebAppFrameToolbarView;
 class WebUITabStripContainerView;
 
+namespace command_bar {
+class CommandBarView;
+}  // namespace command_bar
+
 namespace gfx {
 class AnimationRunner;
 }  // namespace gfx
@@ -331,6 +335,11 @@ class BrowserView : public BrowserWindow,
   }
 
   views::LabelButton* GetGlicButton();
+
+  // Shows/hides the Arc-like command bar overlay (Cmd+T).
+  void ShowCommandBar();
+  void HideCommandBar();
+  bool IsCommandBarVisible() const;
 
   // Accessor for the BrowserView's TabSearchBubbleHost instance.
   TabSearchBubbleHost* GetTabSearchBubbleHost();
@@ -1453,6 +1462,9 @@ class BrowserView : public BrowserWindow,
                 TabStripAndWebAppViewsReparentedState::kMinValue,
                 TabStripAndWebAppViewsReparentedState::kMaxValue>
       tab_strip_web_apps_reparented_state_;
+
+  // The Arc-like command bar overlay for Cmd+T.
+  raw_ptr<command_bar::CommandBarView> command_bar_view_ = nullptr;
 
   mutable base::WeakPtrFactory<BrowserView> weak_ptr_factory_{this};
 };

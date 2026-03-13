@@ -41,6 +41,7 @@
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/actor/ui/actor_overlay_web_view.h"
 #include "chrome/browser/app_mode/app_mode_utils.h"
+#include "chrome/browser/ui/views/command_bar/command_bar_view.h"
 #include "chrome/browser/ash/boca/on_task/on_task_locked_controller.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/desktop_to_mobile_promos/promos_utils.h"
@@ -1044,6 +1045,10 @@ BrowserView::BrowserView(Browser* browser)
 
   window_scrim_view_ = AddChildView(std::make_unique<ScrimView>());
   window_scrim_view_->layer()->SetName("WindowScrimView");
+
+  // Arc-like command bar overlay (shown on Cmd+T).
+  command_bar_view_ = AddChildView(
+      std::make_unique<command_bar::CommandBarView>(browser_.get()));
 
 #if BUILDFLAG(IS_WIN)
   // Create a custom JumpList and add it to an observer of TabRestoreService
@@ -6229,6 +6234,22 @@ void BrowserView::ApplyScreenshotSettings(bool allow) {
   GetWidget()->SetAllowScreenshots(allow);
 }
 #endif  // BUILDFLAG(ENTERPRISE_SCREENSHOT_PROTECTION)
+
+void BrowserView::ShowCommandBar() {
+  if (command_bar_view_) {
+    command_bar_view_->Show();
+  }
+}
+
+void BrowserView::HideCommandBar() {
+  if (command_bar_view_) {
+    command_bar_view_->Hide();
+  }
+}
+
+bool BrowserView::IsCommandBarVisible() const {
+  return command_bar_view_ && command_bar_view_->is_visible();
+}
 
 BEGIN_METADATA(BrowserView)
 ADD_READONLY_PROPERTY_METADATA(gfx::Rect, FindBarBoundingBox)

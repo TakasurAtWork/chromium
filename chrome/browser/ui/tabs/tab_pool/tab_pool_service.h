@@ -19,12 +19,19 @@
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "components/keyed_service/core/keyed_service.h"
 #include "components/sessions/core/session_id.h"
+#include "content/public/browser/web_contents_observer.h"
+#include "ui/base/models/image_model.h"
 
 class Browser;
 class BrowserWindowInterface;
+enum class TabChangeType;
 class GlobalBrowserCollection;
 class Profile;
 class TabStripModel;
+
+namespace tabs {
+class TabInterface;
+}
 
 namespace content {
 class WebContents;
@@ -83,6 +90,9 @@ class TabPoolService : public BrowserCollectionObserver,
       TabStripModel* tab_strip_model,
       const TabStripModelChange& change,
       const TabStripSelectionChange& selection) override;
+  void OnTabChangedAt(tabs::TabInterface* tab,
+                      int index,
+                      TabChangeType change_type) override;
 
   // Schedules a deferred mirror sync. Multiple calls coalesce into one.
   void ScheduleMirrorSync();
@@ -97,7 +107,8 @@ class TabPoolService : public BrowserCollectionObserver,
                           SessionID source_window_id,
                           SessionID source_tab_id,
                           int source_index,
-                          const std::u16string& title);
+                          const std::u16string& title,
+                          const ui::ImageModel& favicon);
 
   // Closes the real tab and all its mirrors across all windows.
   void CloseRealTabAndMirrors(SessionID source_tab_id);

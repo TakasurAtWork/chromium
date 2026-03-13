@@ -5,6 +5,7 @@
 #include "chrome/browser/ui/tabs/tab_pool/tab_pool_service.h"
 
 #include "base/logging.h"
+#include "chrome/browser/favicon/favicon_utils.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/sessions/session_restore.h"
 #include "chrome/browser/ui/browser.h"
@@ -15,6 +16,9 @@
 #include "chrome/browser/ui/tabs/tab_pool/mirror_tab_data.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "components/sessions/content/session_tab_helper.h"
+#include "chrome/browser/ui/tabs/tab_change_type.h"
+#include "components/tabs/public/tab_interface.h"
+#include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/web_contents.h"
 
 namespace tab_pool {
@@ -376,6 +380,17 @@ void TabPoolService::OnTabStripModelChanged(
   }
 }
 
+void TabPoolService::OnTabChangedAt(tabs::TabInterface* tab,
+                                    int index,
+                                    TabChangeType change_type) {
+  if (processing_depth_ > 0) {
+    return;
+  }
+  // A tab's title or favicon changed — schedule a mirror sync to update
+  // mirror metadata in other windows.
+  ScheduleMirrorSync();
+}
+
 void TabPoolService::ScheduleMirrorSync() {
   if (mirror_sync_pending_) {
     return;
@@ -422,12 +437,14 @@ void TabPoolService::SyncAllMirrors() {
     SessionID tab_id;
     SessionID window_id;
     raw_ptr<TabStripModel> tab_strip;
-    int index;
+    int index;  // Index among real tabs only (excludes mirrors).
     std::u16string title;
+    ui::ImageModel favicon;
   };
   std::vector<RealTabInfo> real_tabs;
 
   for (const auto& [tab_strip, window_id] : window_tab_strip_map_) {
+    int real_index = 0;
     for (int i = 0; i < tab_strip->count(); ++i) {
       content::WebContents* contents = tab_strip->GetWebContentsAt(i);
       if (!contents || MirrorTabData::IsMirrorTab(contents)) {
@@ -435,10 +452,18 @@ void TabPoolService::SyncAllMirrors() {
       }
       SessionID tab_id = sessions::SessionTabHelper::IdForTab(contents);
       if (!tab_id.is_valid()) {
+        ++real_index;
         continue;
       }
+      ui::ImageModel favicon;
+      gfx::Image raw_favicon = favicon::TabFaviconFromWebContents(contents);
+      if (!raw_favicon.IsEmpty()) {
+        favicon = ui::ImageModel::FromImage(raw_favicon);
+      }
       real_tabs.push_back(
-          {tab_id, window_id, tab_strip, i, contents->GetTitle()});
+          {tab_id, window_id, tab_strip, real_index, contents->GetTitle(),
+           favicon});
+      ++real_index;
     }
   }
 
@@ -454,8 +479,15 @@ void TabPoolService::SyncAllMirrors() {
     SessionID source_tab_id;
     int source_index;
     std::u16string title;
+    ui::ImageModel favicon;
   };
   std::vector<PendingMirrorCreate> pending_creates;
+
+  // Build a lookup map for quick access to real tab info by tab ID.
+  std::map<SessionID, const RealTabInfo*> real_tab_lookup;
+  for (const auto& info : real_tabs) {
+    real_tab_lookup[info.tab_id] = &info;
+  }
 
   for (const auto& [tab_strip, window_id] : window_tab_strip_map_) {
     // Build set of tab IDs that should have mirrors in this window.
@@ -466,8 +498,7 @@ void TabPoolService::SyncAllMirrors() {
       }
     }
 
-    // Remove stale mirrors (mirrors for tabs that no longer exist or are
-    // now in this window).
+    // Remove stale mirrors and update existing ones' metadata.
     for (int i = tab_strip->count() - 1; i >= 0; --i) {
       content::WebContents* contents = tab_strip->GetWebContentsAt(i);
       MirrorTabData* data =
@@ -478,8 +509,13 @@ void TabPoolService::SyncAllMirrors() {
                      << window_id.id();
           tab_strip->CloseWebContentsAt(i, TabCloseTypes::CLOSE_NONE);
         } else {
-          // Mirror exists and is valid — remove from expected so we
-          // don't create a duplicate.
+          // Mirror exists and is valid — update its metadata from source.
+          auto it = real_tab_lookup.find(data->source_tab_id());
+          if (it != real_tab_lookup.end()) {
+            data->set_source_title(it->second->title);
+            data->set_source_favicon(it->second->favicon);
+            data->set_source_tab_index(it->second->index);
+          }
           expected_mirrors.erase(data->source_tab_id());
         }
       }
@@ -487,13 +523,11 @@ void TabPoolService::SyncAllMirrors() {
 
     // Collect missing mirrors for deferred creation.
     for (const auto& needed_id : expected_mirrors) {
-      for (const auto& info : real_tabs) {
-        if (info.tab_id == needed_id) {
-          pending_creates.push_back(
-              {window_id, info.window_id, info.tab_id, info.index,
-               info.title});
-          break;
-        }
+      auto it = real_tab_lookup.find(needed_id);
+      if (it != real_tab_lookup.end()) {
+        pending_creates.push_back(
+            {window_id, it->second->window_id, it->second->tab_id,
+             it->second->index, it->second->title, it->second->favicon});
       }
     }
   }
@@ -508,7 +542,7 @@ void TabPoolService::SyncAllMirrors() {
         base::BindOnce(&TabPoolService::CreateSingleMirror,
                        weak_factory_.GetWeakPtr(), op.target_window_id,
                        op.source_window_id, op.source_tab_id,
-                       op.source_index, op.title));
+                       op.source_index, op.title, op.favicon));
   }
 
   if (pending_creates.empty()) {
@@ -522,7 +556,8 @@ void TabPoolService::CreateSingleMirror(SessionID target_window_id,
                                         SessionID source_window_id,
                                         SessionID source_tab_id,
                                         int source_index,
-                                        const std::u16string& title) {
+                                        const std::u16string& title,
+                                        const ui::ImageModel& favicon) {
   // Find the target tab strip by window ID.
   TabStripModel* target_strip = nullptr;
   for (const auto& [tab_strip, window_id] : window_tab_strip_map_) {
@@ -552,11 +587,33 @@ void TabPoolService::CreateSingleMirror(SessionID target_window_id,
       content::WebContents::Create(params);
   MirrorTabData::CreateForWebContents(mirror.get(), source_window_id,
                                       source_tab_id, source_index, title,
-                                      ui::ImageModel());
+                                      favicon);
   LOG(ERROR) << "[TabPool] Creating mirror in window "
              << target_window_id.id() << " for tab " << source_tab_id.id();
-  target_strip->InsertWebContentsAt(target_strip->count(), std::move(mirror),
-                                    ADD_NONE);
+
+  // Insert after real tabs, in source order. Count real tabs first,
+  // then offset by source_index.
+  int real_count = 0;
+  for (int i = 0; i < target_strip->count(); ++i) {
+    content::WebContents* c = target_strip->GetWebContentsAt(i);
+    if (c && !MirrorTabData::IsMirrorTab(c)) {
+      ++real_count;
+    }
+  }
+  // Place mirrors after real tabs, ordered by source_index.
+  // Find the right spot among existing mirrors.
+  int insert_at = real_count;
+  for (int i = real_count; i < target_strip->count(); ++i) {
+    content::WebContents* c = target_strip->GetWebContentsAt(i);
+    MirrorTabData* existing =
+        c ? MirrorTabData::FromWebContents(c) : nullptr;
+    if (existing && existing->source_tab_index() > source_index) {
+      insert_at = i;
+      break;
+    }
+    insert_at = i + 1;
+  }
+  target_strip->InsertWebContentsAt(insert_at, std::move(mirror), ADD_NONE);
 
   --processing_depth_;
 

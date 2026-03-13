@@ -16,15 +16,18 @@ source_set("tab_pool") {
 
   deps = [
     "//base",
+    "//chrome/browser/favicon",
     "//chrome/browser/profiles:profile",
     "//chrome/browser/sessions",
     "//chrome/browser/ui/browser_window",
+    "//chrome/browser/ui/tabs:tab_enums",
     "//chrome/browser/ui/tabs:tab_strip_model_observer",
     "//components/keyed_service/core",
     "//components/sessions",
     "//components/tabs:public",
     "//content/public/browser",
     "//ui/base",
+    "//ui/gfx",
   ]
 
   public_deps = [ "//chrome/browser:browser_public_dependencies" ]

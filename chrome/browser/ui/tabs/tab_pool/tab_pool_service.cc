@@ -4,6 +4,8 @@
 
 #include "chrome/browser/ui/tabs/tab_pool/tab_pool_service.h"
 
+#include <algorithm>
+
 #include "base/logging.h"
 #include "chrome/browser/favicon/favicon_utils.h"
 #include "chrome/browser/profiles/profile.h"
@@ -534,6 +536,16 @@ void TabPoolService::SyncAllMirrors() {
 
   --processing_depth_;
 
+  // Sort pending creations by source window then source index so mirrors
+  // appear in the same order as real tabs in their source windows.
+  std::sort(pending_creates.begin(), pending_creates.end(),
+            [](const PendingMirrorCreate& a, const PendingMirrorCreate& b) {
+              if (a.source_window_id != b.source_window_id) {
+                return a.source_window_id < b.source_window_id;
+              }
+              return a.source_index < b.source_index;
+            });
+
   // Post each mirror creation as a separate task so the view/paint system
   // can process each addition independently without hierarchy conflicts.
   for (const auto& op : pending_creates) {
@@ -591,29 +603,10 @@ void TabPoolService::CreateSingleMirror(SessionID target_window_id,
   LOG(ERROR) << "[TabPool] Creating mirror in window "
              << target_window_id.id() << " for tab " << source_tab_id.id();
 
-  // Insert after real tabs, in source order. Count real tabs first,
-  // then offset by source_index.
-  int real_count = 0;
-  for (int i = 0; i < target_strip->count(); ++i) {
-    content::WebContents* c = target_strip->GetWebContentsAt(i);
-    if (c && !MirrorTabData::IsMirrorTab(c)) {
-      ++real_count;
-    }
-  }
-  // Place mirrors after real tabs, ordered by source_index.
-  // Find the right spot among existing mirrors.
-  int insert_at = real_count;
-  for (int i = real_count; i < target_strip->count(); ++i) {
-    content::WebContents* c = target_strip->GetWebContentsAt(i);
-    MirrorTabData* existing =
-        c ? MirrorTabData::FromWebContents(c) : nullptr;
-    if (existing && existing->source_tab_index() > source_index) {
-      insert_at = i;
-      break;
-    }
-    insert_at = i + 1;
-  }
-  target_strip->InsertWebContentsAt(insert_at, std::move(mirror), ADD_NONE);
+  // Append mirrors at the end of the tab strip so new tabs always
+  // appear at the bottom in every window.
+  target_strip->InsertWebContentsAt(target_strip->count(), std::move(mirror),
+                                    ADD_NONE);
 
   --processing_depth_;
 

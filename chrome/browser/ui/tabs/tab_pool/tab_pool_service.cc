@@ -457,6 +457,13 @@ void TabPoolService::SyncAllMirrors() {
         ++real_index;
         continue;
       }
+      // Skip NTP tabs — don't mirror them to other windows.
+      GURL url = contents->GetLastCommittedURL();
+      if (url.is_empty() || url == GURL("chrome://newtab/") ||
+          url == GURL("chrome://new-tab-page/")) {
+        ++real_index;
+        continue;
+      }
       ui::ImageModel favicon;
       gfx::Image raw_favicon = favicon::TabFaviconFromWebContents(contents);
       if (!raw_favicon.IsEmpty()) {

@@ -13,6 +13,8 @@
 #include "chrome/browser/ui/browser.h"
 #include "chrome/browser/ui/browser_navigator.h"
 #include "chrome/browser/ui/browser_navigator_params.h"
+#include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "content/public/browser/web_contents.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "components/omnibox/browser/autocomplete_classifier.h"
 #include "components/omnibox/browser/autocomplete_controller.h"
@@ -31,7 +33,6 @@
 #include "ui/views/controls/textfield/textfield.h"
 #include "ui/views/layout/box_layout.h"
 #include "ui/views/layout/box_layout_view.h"
-#include "ui/views/layout/fill_layout.h"
 #include "ui/views/painter.h"
 
 namespace command_bar {
@@ -128,7 +129,7 @@ END_METADATA
 // --- CommandBarView ---
 
 CommandBarView::CommandBarView(Browser* browser) : browser_(browser) {
-  SetLayoutManager(std::make_unique<views::FillLayout>());
+  // No layout manager — we position children manually in Layout().
   SetVisible(false);
 
   // Paint to a compositor layer so the command bar overlays all other views
@@ -342,8 +343,21 @@ void CommandBarView::CommitSelection() {
     }
   }
 
+  // If the active tab is an NTP (empty), navigate it instead of creating
+  // a new tab. This matches Arc's behavior where new windows don't
+  // accumulate NTP tabs.
+  content::WebContents* active_contents =
+      browser_->tab_strip_model()->GetActiveWebContents();
+  bool active_is_ntp =
+      active_contents &&
+      (active_contents->GetLastCommittedURL().is_empty() ||
+       active_contents->GetLastCommittedURL() == GURL("chrome://newtab/") ||
+       active_contents->GetLastCommittedURL() == GURL("chrome://new-tab-page/"));
+
   NavigateParams params(browser_, url, ui::PAGE_TRANSITION_TYPED);
-  params.disposition = WindowOpenDisposition::NEW_FOREGROUND_TAB;
+  params.disposition = active_is_ntp
+                           ? WindowOpenDisposition::CURRENT_TAB
+                           : WindowOpenDisposition::NEW_FOREGROUND_TAB;
   Navigate(&params);
 }
 

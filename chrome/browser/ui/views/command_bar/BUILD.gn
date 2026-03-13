@@ -19,7 +19,10 @@ source_set("command_bar") {
     "//ui/base",
     "//ui/color",
     "//ui/gfx",
+    "//ui/compositor",
     "//ui/views",
+    "//chrome/browser/ui/tabs:tab_strip",
+    "//content/public/browser",
   ]
 
   public_deps = [ "//chrome/browser:browser_public_dependencies" ]
